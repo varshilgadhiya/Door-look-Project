@@ -1,0 +1,425 @@
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <WiFi.h>
+#include <EEPROM.h>
+#include <IOXhop_FirebaseESP32.h>
+
+// Firebase Configuration (REPLACE THESE)
+//#define FIREBASE_HOST "door-control-e7e38-default-rtdb.firebaseio.com"
+#define FIREBASE_HOST "lock-control-df1e2-default-rtdb.firebaseio.com"
+#define FIREBASE_AUTH "ULAHRBAIKDQA14bPuZMO3qKdr4xolqBNTBTwzLGH"
+
+// Motor Control Pins (Uncomment if using motors)
+#define EN1 23
+#define IN1 22
+#define IN2 21
+#define STOP 0
+#define FORWARD 1
+#define REVERSE 2
+//#define NUM_POSITIONS 3
+//const int positions[NUM_POSITIONS] = {6, 10, 20};
+//const int delays[NUM_POSITIONS] = {6000, 10000, 20000};
+#define NUM_POSITIONS 1
+const int positions[NUM_POSITIONS] = {10};
+const int delays[NUM_POSITIONS] = {10000};
+// BLE UUIDs
+const char *serviceUUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+const char *characteristicUUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+#define MAX_CREDENTIALS 4
+#define EEPROM_SIZE 512
+#define CREDENTIAL_SIZE 97
+// Firebase Paths
+#define DEVICE_CONTROL_PATH "/LOCK_CONTROL"
+#define FORWARD_STATUS_PATH "/FORWARD_STATUS/"
+#define REVERSE_STATUS_PATH "/REVERSE_STATUS/"
+// Variables
+BLEServer *pServer = NULL;
+BLECharacteristic *pCharacteristic = NULL;
+bool deviceConnected = false;
+bool oldDeviceConnected = false;
+bool wifiConnected = false;
+bool firebaseInitialized = false;
+bool expectingSSID = true;
+struct UserCredentials {
+  uint32_t userId;
+  char ssid[32] = "";
+  char password[64] = "";
+};
+UserCredentials credentials[MAX_CREDENTIALS];
+// Part 2: Function Prototypes
+void saveCredentialsToEEPROM();
+bool loadCredentialsFromEEPROM();
+bool connectToWiFi();
+void startBLE();
+void printStoredCredentials();
+void removeUserById(uint32_t userId);
+// Motor functions (uncomment if using)
+void control_motor(int direction);
+void moveMotor(int direction, int position);
+int getDelay(int position);
+void update_button_state(int position, String forward_state, String reverse_state);
+void handleForwardStatus(const String &key, const String &data);
+void handleReverseStatus(const String &key, const String &data);
+void handleFirebaseStream(FirebaseStream stream);
+void startFirebaseStreaming();
+void disableBLE();
+void initializeFirebase();
+// Part 3: BLE Server Callbacks
+class ServerCallback : public BLEServerCallbacks {
+  void onConnect(BLEServer *pServer) {
+    deviceConnected = true;
+    Serial.println("Device Connected");
+  }
+  void onDisconnect(BLEServer *pServer) {
+    deviceConnected = false;
+    Serial.println("Device Disconnected");
+  }
+};
+// Part 4: BLE Characteristic Callbacks
+class MyCharacteristicCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic) {
+    String receivedData = pCharacteristic->getValue();
+    if (receivedData.length() >= 0) {
+      if (receivedData.startsWith("remove|")) {
+        // Extract userId from the received string
+        uint32_t userId;
+        if (sscanf(receivedData.c_str(), "remove|%u", &userId) == 1) {
+          Serial.printf("Removing user with ID: %u\n", userId);
+          removeUserById(userId);
+          saveCredentialsToEEPROM();
+        } else {
+          Serial.println("Invalid remove format. Use remove|<userId>");
+        }
+        return;
+      }
+      int nextCredentialIndex = -1;
+      for (int i = 0; i < MAX_CREDENTIALS; i++) {
+        if (credentials[i].ssid[0] == '\0') {
+          nextCredentialIndex = i;
+          break;
+        }
+      }
+      if (nextCredentialIndex != -1) {
+        if (sscanf(receivedData.c_str(), "%u|%31[^|]|%63[^]", &credentials[nextCredentialIndex].userId, credentials[nextCredentialIndex].ssid, credentials[nextCredentialIndex].password) == 3) {
+          Serial.printf("Received: ID %u, SSID %s, Password %s\n", credentials[nextCredentialIndex].userId, credentials[nextCredentialIndex].ssid, credentials[nextCredentialIndex].password);
+          saveCredentialsToEEPROM();
+          if (connectToWiFi()) {
+            disableBLE();
+            initializeFirebase();
+            startFirebaseStreaming();
+          } else {
+            Serial.println("WiFi connection failed.");
+          }
+        } else {
+          Serial.println("Invalid data format received. Use userId|ssid|password");
+        }
+      } else {
+        Serial.println("Maximum credentials stored.");
+      }
+    }
+  }
+};
+// Part 5: Setup and Loop
+void setup() {
+  Serial.begin(115200);
+  EEPROM.begin(EEPROM_SIZE);
+  if (loadCredentialsFromEEPROM()) {
+    Serial.println("Credentials loaded from EEPROM:");
+    printStoredCredentials();
+    if (!connectToWiFi()) {
+      startBLE();
+    } else {
+      
+        initializeFirebase();
+        startFirebaseStreaming();
+     }
+    
+  } else {
+    Serial.println("No credentials found in EEPROM. Starting BLE.");
+    startBLE();
+  }
+  // Motor setup (Optional - uncomment if needed)
+  pinMode(EN1, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  control_motor(STOP);
+}
+/*void loop() {
+  if (firebaseInitialized && Firebase.failed()) {
+    Serial.println("Stopping Firebase stream...");
+     WiFi.reconnect();
+    Serial.print("Firebase stream failed: ");
+    Serial.println(Firebase.error());
+    static unsigned long lastRetryTime = 0;
+    if (millis() - lastRetryTime > 5000) {
+      
+      Serial.println("Retrying Firebase streaming...");
+      startFirebaseStreaming();
+      lastRetryTime = millis();
+    }
+  }
+  if (!deviceConnected && oldDeviceConnected) {
+    delay(500);
+    pServer->startAdvertising();
+    Serial.println("Restart advertising");
+    oldDeviceConnected = deviceConnected;
+  }
+  oldDeviceConnected = deviceConnected;
+  delay(10);
+}
+*/
+void loop() {
+  static unsigned long lastRetryTime = 0;
+  const unsigned long retryInterval = 5000; // Retry every 5 seconds
+  // Check Firebase connection status
+  if (firebaseInitialized && Firebase.failed()) {
+    Serial.print("Error! Firebase stream failed: ");
+    Serial.println(Firebase.error());
+    if (millis() - lastRetryTime >= retryInterval) {
+      lastRetryTime = millis();
+      
+      // Ensure WiFi is connected
+      if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("WiFi disconnected. Attempting reconnection...");
+        WiFi.disconnect();          // Force a clean WiFi reconnect
+        delay(1000);                // Wait before reconnecting
+        if (connectToWiFi()) {
+          Serial.println("WiFi reconnected. Reinitializing Firebase...");
+          initializeFirebase();
+          startFirebaseStreaming();
+        } else {
+          Serial.println("WiFi reconnection failed. Retrying later...");
+        }
+      } else {
+        // WiFi is connected, retry Firebase stream
+        Serial.println("Retrying Firebase stream...");
+        startFirebaseStreaming();
+      }
+    }
+  }
+  // BLE connection handling
+  if (!deviceConnected && oldDeviceConnected) {
+    delay(500); // Give the BLE stack some time
+    pServer->startAdvertising();
+    Serial.println("Restarting BLE advertising...");
+    oldDeviceConnected = deviceConnected;
+  }
+  oldDeviceConnected = deviceConnected;
+  delay(10); // Short delay for stability
+}
+// Part 6: EEPROM Functions
+void saveCredentialsToEEPROM() {
+  for (int i = 0; i < MAX_CREDENTIALS; i++) {
+    EEPROM.put(i * CREDENTIAL_SIZE, credentials[i]);
+  }
+  EEPROM.commit();
+}
+bool loadCredentialsFromEEPROM() {
+  bool loaded = false;
+  for (int i = 0; i < MAX_CREDENTIALS; i++) {
+    EEPROM.get(i * CREDENTIAL_SIZE, credentials[i]);
+    if (credentials[i].ssid[0] != '\0') {
+      loaded = true;
+    }
+  }
+  return loaded;
+}
+void printStoredCredentials() {
+  for (int i = 0; i < MAX_CREDENTIALS; i++) {
+    if (credentials[i].ssid[0] != '\0') {
+      Serial.print("Credential ");
+      Serial.print(i + 1);
+      Serial.print(": ID=");
+      Serial.print(credentials[i].userId);
+      Serial.print(", SSID=");
+      Serial.print(credentials[i].ssid);
+      Serial.print(", Password=");
+      Serial.println(credentials[i].password);
+    }
+  }
+}
+void removeUserById(uint32_t userId) {
+  bool found = false; // Flag to track if the ID is found
+  for (int i = 0; i < MAX_CREDENTIALS; i++) {
+    if (credentials[i].ssid[0] != '\0' && credentials[i].userId == userId) {
+      Serial.printf("Removing credentials for user ID: %u\n", userId);
+      memset(&credentials[i], 0, sizeof(UserCredentials)); // Clear the credentials
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    Serial.printf("User ID %u not found.\n", userId);
+  }
+}
+// Part 7: WiFi Connection
+bool connectToWiFi() {
+  for (int i = 0; i < MAX_CREDENTIALS; i++) {
+    if (credentials[i].ssid[0] != '\0') {
+      WiFi.begin(credentials[i].ssid, credentials[i].password);
+      Serial.print("Connecting to ");
+      Serial.println(credentials[i].ssid);
+      int attempts = 10;
+      while (WiFi.status() != WL_CONNECTED && attempts > 0) {
+        delay(1000);
+        Serial.print(".");
+        attempts--;
+      }
+      Serial.println("");
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("Connected to ");
+        Serial.println(credentials[i].ssid);
+        Serial.print("IP address: ");
+        Serial.println(WiFi.localIP());
+        wifiConnected = true;
+        return true;
+      } else {
+        Serial.println("Connection failed.");
+      }
+    }
+  }
+  Serial.println("No valid WiFi credentials found or all connections failed.");
+  wifiConnected = false;
+  return false;
+}
+// Part 8: BLE Start and Disable
+void startBLE() {
+  BLEDevice::init("ESP32_BLE_WIFI_SETUP");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallback());
+  BLEService *pService = pServer->createService(serviceUUID);
+  pCharacteristic = pService->createCharacteristic(
+      characteristicUUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  pCharacteristic->setCallbacks(new MyCharacteristicCallbacks());
+  pCharacteristic->setValue("WiFi credentials");
+  pService->start();
+  pServer->getAdvertising()->start();
+  Serial.println("Waiting for a BLE connection...");
+  expectingSSID = true;
+}
+void disableBLE() {
+  pServer->getAdvertising()->stop();
+  Serial.println("BLE advertising stopped");
+  if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) {
+    esp_err_t errRc = esp_bt_controller_disable();
+    if (errRc == ESP_OK) {
+      Serial.println("Bluetooth controller disabled");
+    } else {
+      Serial.print("Failed to disable Bluetooth controller, error code: ");
+      Serial.println(errRc);
+    }
+  } else {
+    Serial.println("Bluetooth controller is not enabled, skipping disable step.");
+  }
+}
+// Part 9: Firebase Functions
+void initializeFirebase() {
+  Firebase.begin(FIREBASE_HOST, FIREBASE_AUTH);
+  Serial.println("Firebase initialized");
+  firebaseInitialized = true;
+  delay(4000); // Give Firebase time to initialize
+}
+void startFirebaseStreaming() {
+Firebase.stream(DEVICE_CONTROL_PATH, handleFirebaseStream);
+Serial.println("Firebase streaming started");
+}
+void handleFirebaseStream(FirebaseStream stream) {
+String path = stream.getPath();
+String data = stream.getDataString();
+if (path.isEmpty() || data.isEmpty()) {
+return;
+}
+Serial.print("Path: ");
+Serial.println(path);
+Serial.print("Data: ");
+Serial.println(data);
+if (path.startsWith(FORWARD_STATUS_PATH)) {
+String key = path.substring(path.lastIndexOf("/") + 1);
+Serial.print("Forward status key: ");
+Serial.println(key);
+handleForwardStatus(key, data);
+} else if (path.startsWith(REVERSE_STATUS_PATH)) {
+String key = path.substring(path.lastIndexOf("/") + 1);
+Serial.print("Reverse status key: ");
+Serial.println(key);
+handleReverseStatus(key, data);
+} else {
+Serial.print("Unhandled path: ");
+Serial.println(path);
+}
+}
+void handleForwardStatus(const String &key, const String &data) {
+Serial.print("Handling Forward Status for ");
+Serial.print(key);
+Serial.print(" with data ");
+Serial.println(data);
+if (data == "1") {
+if (key == "10cm_F") {
+moveMotor(FORWARD, 10);
+}
+}
+}
+void handleReverseStatus(const String &key, const String &data) {
+Serial.print("Handling Reverse Status for ");
+Serial.print(key);
+Serial.print(" with data ");
+Serial.println(data);
+
+if (data == "1") {
+if (key == "10cm_R") {
+moveMotor(REVERSE, 10);
+}
+}
+}
+void control_motor(int direction) {
+switch (direction) {
+case STOP:
+digitalWrite(EN1, LOW);
+digitalWrite(IN1, LOW);
+digitalWrite(IN2, LOW);
+break;
+case FORWARD:
+digitalWrite(EN1, HIGH);
+digitalWrite(IN1, LOW);
+digitalWrite(IN2, HIGH);
+break;
+case REVERSE:
+digitalWrite(EN1, HIGH);
+digitalWrite(IN1, HIGH);
+digitalWrite(IN2, LOW);
+break;
+}
+}
+void moveMotor(int direction, int position) {
+Serial.print("Moving motor ");
+if (direction == FORWARD) {
+Serial.print("FORWARD ");
+} else if (direction == REVERSE) {
+Serial.print("REVERSE ");
+}
+Serial.print("to position ");
+Serial.println(position);
+control_motor(direction);
+delay(getDelay(position));
+control_motor(STOP);
+update_button_state(position, "0", "0");
+}
+int getDelay(int position) {
+for (int i = 0; i < NUM_POSITIONS; i++) {
+if (positions[i] == position) {
+return delays[i];
+}
+}
+return 0;
+}
+void update_button_state(int position, String forward_state, String reverse_state) {
+Serial.print("Updating button state for position ");
+Serial.println(position);
+String forward_path = "/LOCK_CONTROL/FORWARD_STATUS/" + String(position) + "cm_F";
+String reverse_path = "/LOCK_CONTROL/REVERSE_STATUS/" + String(position) + "cm_R";
+Firebase.setString(forward_path, forward_state);
+Firebase.setString(reverse_path, reverse_state);
+}
+ 
